@@ -126,7 +126,7 @@ export default function ParticleScene({
     // Particle Engine
     const particleEngine = new ParticleEngine({
       count: 10000,
-      size: 0.6,
+      size: 1,
       color: new THREE.Color(0x888888),
       colorVariation: 0.05,
       damping: 0.985,
