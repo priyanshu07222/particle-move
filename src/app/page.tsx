@@ -1,13 +1,11 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
-import { DebugInfo, GestureType, Point } from '@/lib/types';
-import { ParticleSystem } from '@/lib/particles';
+import { useState, useCallback, useRef } from 'react';
+import { DebugInfo, GestureType } from '@/lib/types';
+import { ParticleMode } from '@/lib/particles';
 import GestureVideo from '@/components/GestureVideo';
-import ParticleCanvas from '@/components/ParticleCanvas';
-import EmojiOverlay from '@/components/EmojiOverlay';
 import GestureGuide from '@/components/GestureGuide';
-import ParticlePlayground from '@/components/ParticlePlayground';
+import ParticleScene, { ParticleStats } from '@/components/ParticleScene';
 
 export default function Home() {
   const [debugInfo, setDebugInfo] = useState<DebugInfo>({
@@ -17,117 +15,131 @@ export default function Home() {
     particleCount: 0,
     cameraStatus: 'loading',
   });
+  const [particleStats, setParticleStats] = useState<ParticleStats>({
+    fps: 0,
+    particleCount: 0,
+    activeForces: 0,
+    currentMode: 'FREE',
+    handPresent: false,
+  });
   const [showGuide, setShowGuide] = useState(false);
+  const [showDebug, setShowDebug] = useState(false);
   const [isTracking, setIsTracking] = useState(false);
-  const [showParticleDemo, setShowParticleDemo] = useState(false);
-  const [particleCount, setParticleCount] = useState(0);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const particlesRef = useRef<ParticleSystem | null>(null);
 
   const handleDebugUpdate = useCallback((info: Partial<DebugInfo>) => {
     setDebugInfo(prev => ({ ...prev, ...info }));
   }, []);
 
-  const handleGestureTrigger = useCallback((gesture: GestureType, position: Point) => {
-    setDebugInfo(prev => ({ ...prev, currentGesture: gesture }));
+  const handleParticleStats = useCallback((stats: ParticleStats) => {
+    setParticleStats(stats);
   }, []);
 
-  // Update particle count periodically
-  useEffect(() => {
-    const interval = setInterval(() => {
-      if (particlesRef.current) {
-        setParticleCount(particlesRef.current.getParticleCount());
-      }
-    }, 100);
-    return () => clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
-    particlesRef.current = new ParticleSystem();
-    return () => {
-      particlesRef.current = null;
-    };
-  }, []);
+  const getModeColor = (mode: ParticleMode): string => {
+    switch (mode) {
+      case 'FREE': return 'text-green-400';
+      case 'FOLLOW': return 'text-cyan-400';
+      case 'SWIRL': return 'text-purple-400';
+      case 'WAVE': return 'text-blue-400';
+      default: return 'text-gray-400';
+    }
+  };
 
   return (
-    <main className="relative min-h-screen w-full overflow-hidden bg-zinc-950">
-      {/* Video Layer */}
-      <GestureVideo
-        videoRef={videoRef}
-        currentGesture={debugInfo.currentGesture}
-        isTracking={isTracking}
-        onDebugUpdate={handleDebugUpdate}
-      />
+    <main className="relative min-h-screen w-full overflow-hidden bg-black">
+      {/* Video Layer (behind particles) */}
+      <div className="absolute inset-0" style={{ zIndex: 1 }}>
+        <GestureVideo
+          videoRef={videoRef}
+          currentGesture={debugInfo.currentGesture}
+          isTracking={isTracking}
+          onDebugUpdate={handleDebugUpdate}
+        />
+      </div>
 
       {/* Particle Effects Layer */}
-      {particlesRef.current && (
-        <ParticleCanvas
-          particlesRef={particlesRef}
-          onGestureTrigger={handleGestureTrigger}
-        />
-      )}
-
-      {/* Emoji Overlay Layer */}
-      <EmojiOverlay />
+      <ParticleScene
+        isActive={isTracking}
+        showDebug={showDebug}
+        onStatsUpdate={handleParticleStats}
+      />
 
       {/* UI Layer */}
       <div className="absolute top-4 left-4 z-20">
-        <div className="rounded-lg bg-black/60 backdrop-blur-sm p-4 text-white">
-          <h1 className="text-xl font-bold mb-2">✋ Hand Tracking</h1>
-          <div className="text-sm space-y-1">
-            <p>FPS: <span className="text-cyan-400">{debugInfo.fps}</span></p>
-            <p>Hands: <span className={debugInfo.handsDetected ? 'text-green-400' : 'text-gray-400'}>{debugInfo.handsDetected || 0}</span></p>
-            <p>Gesture: <span className="text-yellow-400 font-medium">{debugInfo.currentGesture?.replace('_', ' ') || 'None'}</span></p>
-            <p>Particles: <span className="text-purple-400">{particleCount}</span></p>
+        <div className="rounded-xl bg-black/70 backdrop-blur-md p-4 text-white border border-white/10">
+          <h1 className="text-xl font-bold mb-3 bg-gradient-to-r from-cyan-400 to-purple-400 bg-clip-text text-transparent">
+            ✨ Particle Sculptor
+          </h1>
+          
+          {/* Hand Tracking Stats */}
+          <div className="text-sm space-y-1 mb-3">
             <p>Camera: <span className={
               debugInfo.cameraStatus === 'ready' ? 'text-green-400' :
               debugInfo.cameraStatus === 'error' ? 'text-red-400' : 'text-yellow-400'
             }>{debugInfo.cameraStatus}</span></p>
+            <p>Hands: <span className={debugInfo.handsDetected ? 'text-green-400' : 'text-gray-500'}>{debugInfo.handsDetected || 0}</span></p>
+            <p>Gesture: <span className="text-yellow-400 font-medium">{debugInfo.currentGesture?.replace('_', ' ') || 'None'}</span></p>
           </div>
+
+          {/* Particle Stats */}
+          {isTracking && (
+            <div className="text-sm space-y-1 pt-3 border-t border-white/10">
+              <p>Particles: <span className="text-purple-400 font-mono">{particleStats.particleCount.toLocaleString()}</span></p>
+              <p>FPS: <span className="text-cyan-400 font-mono">{particleStats.fps}</span></p>
+              <p>Mode: <span className={`font-medium ${getModeColor(particleStats.currentMode)}`}>{particleStats.currentMode}</span></p>
+              <p>Forces: <span className="text-orange-400 font-mono">{particleStats.activeForces}</span></p>
+            </div>
+          )}
+
           {debugInfo.handsDetected === 0 && isTracking && debugInfo.cameraStatus === 'ready' && (
-            <p className="text-xs text-orange-400 mt-2">👋 Show your hand to the camera</p>
+            <p className="text-xs text-orange-400 mt-3 animate-pulse">👋 Show your hand to sculpt particles</p>
           )}
         </div>
       </div>
 
-      {/* Guide Button */}
-      <button
-        onClick={() => setShowGuide(!showGuide)}
-        className="absolute top-4 right-4 z-20 rounded-lg bg-white/10 backdrop-blur-sm px-4 py-2 text-white hover:bg-white/20 transition-colors"
-      >
-        {showGuide ? 'Hide Guide' : 'Show Guide'}
-      </button>
+      {/* Control Buttons */}
+      <div className="absolute top-4 right-4 z-20 flex gap-2">
+        {isTracking && (
+          <button
+            onClick={() => setShowDebug(!showDebug)}
+            className={`rounded-lg backdrop-blur-sm px-4 py-2 text-white transition-all ${
+              showDebug 
+                ? 'bg-purple-500/80 hover:bg-purple-500' 
+                : 'bg-white/10 hover:bg-white/20'
+            }`}
+          >
+            {showDebug ? 'Hide Debug' : 'Debug'}
+          </button>
+        )}
+        <button
+          onClick={() => setShowGuide(!showGuide)}
+          className="rounded-lg bg-white/10 backdrop-blur-sm px-4 py-2 text-white hover:bg-white/20 transition-colors"
+        >
+          {showGuide ? 'Hide Guide' : 'Guide'}
+        </button>
+        {isTracking && (
+          <button
+            onClick={() => setIsTracking(false)}
+            className="rounded-lg bg-red-500/80 backdrop-blur-sm px-4 py-2 text-white hover:bg-red-500 transition-colors"
+          >
+            Stop
+          </button>
+        )}
+      </div>
 
-      {/* Particle Demo Button */}
-      <button
-        onClick={() => setShowParticleDemo(!showParticleDemo)}
-        className="absolute top-4 right-36 z-20 rounded-lg bg-purple-500/80 backdrop-blur-sm px-4 py-2 text-white hover:bg-purple-500 transition-colors"
-      >
-        {showParticleDemo ? 'Exit Demo' : 'Particle Demo'}
-      </button>
-
-      {/* Camera Toggle Button */}
+      {/* Start Camera Button */}
       {!isTracking && (
-        <button
-          onClick={() => setIsTracking(true)}
-          className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 rounded-full bg-green-500/80 backdrop-blur-sm px-8 py-4 text-white text-lg font-semibold hover:bg-green-500 transition-colors shadow-lg shadow-green-500/30"
-        >
-          Start Camera
-        </button>
-      )}
-
-      {isTracking && (
-        <button
-          onClick={() => setIsTracking(false)}
-          className="absolute top-4 right-52 z-20 rounded-lg bg-red-500/80 backdrop-blur-sm px-4 py-2 text-white hover:bg-red-500 transition-colors"
-        >
-          Stop Camera
-        </button>
-      )}
-
-      {/* Particle Playground Demo */}
-      {showParticleDemo && (
-        <ParticlePlayground />
+        <div className="absolute inset-0 flex items-center justify-center z-20">
+          <div className="text-center">
+            <button
+              onClick={() => setIsTracking(true)}
+              className="rounded-full bg-gradient-to-r from-cyan-500 to-purple-500 px-10 py-5 text-white text-xl font-bold hover:from-cyan-400 hover:to-purple-400 transition-all shadow-2xl shadow-purple-500/30 hover:shadow-purple-500/50 hover:scale-105"
+            >
+              Start Sculpting
+            </button>
+            <p className="text-gray-400 mt-4 text-sm">Move your hands to control 5,000 particles</p>
+          </div>
+        </div>
       )}
 
       {/* Gesture Guide Modal */}
@@ -137,10 +149,14 @@ export default function Home() {
 
       {/* Instructions */}
       <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20">
-        <div className="rounded-lg bg-black/60 backdrop-blur-sm px-6 py-3 text-white text-center">
-          <p className="text-sm font-medium">🎨 Draw shapes with your hand!</p>
-          <p className="text-xs text-gray-400 mt-1">Move your index finger to create particle trails • Make gestures for special effects</p>
-          <p className="text-xs text-purple-400 mt-1">Supported: Open Palm, Fist, Pinch, Point, Peace, Wave, Swipes</p>
+        <div className="rounded-xl bg-black/70 backdrop-blur-md px-6 py-4 text-white text-center border border-white/10 max-w-lg">
+          <p className="text-sm font-medium mb-2">🎨 Sculpt particles with your hands</p>
+          <div className="text-xs text-gray-400 space-y-1">
+            <p><span className="text-cyan-400">Open palm</span> → Push particles away</p>
+            <p><span className="text-purple-400">Closed fist</span> → Attract particles</p>
+            <p><span className="text-yellow-400">Fast swipe</span> → Create turbulence</p>
+            <p><span className="text-green-400">Circular motion</span> → Vortex effect</p>
+          </div>
         </div>
       </div>
     </main>

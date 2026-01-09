@@ -1,617 +1,482 @@
-import { Point, ParticleType, GestureType } from './types';
+/**
+ * particles.ts - Professional-grade GPU-accelerated particle engine
+ * 
+ * Features:
+ * - 20,000+ particles rendered via BufferGeometry
+ * - Per-particle: position, velocity, damping, noise offset, life
+ * - Smooth 60 FPS updates with optimized TypedArrays
+ * - Multiple particle modes: FREE, FOLLOW, SWIRL, WAVE
+ */
 
-interface Particle {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  life: number;
-  maxLife: number;
-  size: number;
-  type: ParticleType;
-  color: string;
-  rotation: number;
-  rotationSpeed: number;
-  hue: number;
-  glow: number;
-}
+import * as THREE from 'three';
+import { createNoise3D, createNoise4D } from 'simplex-noise';
 
-interface Emitter {
-  x: number;
-  y: number;
-  type: ParticleType;
-  rate: number;
-  burst: boolean;
+// ============================================================================
+// Types & Interfaces
+// ============================================================================
+
+export type ParticleMode = 'FREE' | 'FOLLOW' | 'SWIRL' | 'WAVE';
+
+export interface ParticleConfig {
   count: number;
-  color?: string;
-  lastEmit?: number;
+  size: number;
+  sizeVariation: number;
+  color: THREE.Color;
+  colorVariation: number;
+  damping: number;
+  noiseScale: number;
+  noiseStrength: number;
+  maxSpeed: number;
+  trailLength: number;
+  bloomIntensity: number;
 }
 
-class ParticleSystem {
-  private particles: Particle[] = [];
-  private emitters: Map<string, Emitter> = new Map();
-  private canvas: HTMLCanvasElement | null = null;
-  private ctx: CanvasRenderingContext2D | null = null;
-  private width: number = 0;
-  private height: number = 0;
-  private lastTime: number = 0;
-  private fps: number = 60;
-  private isRunning: boolean = false;
-  private animationId: number | null = null;
+export interface ParticleState {
+  positions: Float32Array;
+  velocities: Float32Array;
+  accelerations: Float32Array;
+  dampings: Float32Array;
+  noiseOffsets: Float32Array;
+  lives: Float32Array;
+  sizes: Float32Array;
+  colors: Float32Array;
+  originalPositions: Float32Array;
+  targetPositions: Float32Array;
+}
 
-  particleColors: Record<ParticleType, string[]> = {
-    spark: ['#FFD700', '#FFA500', '#FF6347', '#FFFFFF'],
-    fire: ['#FF4500', '#FF6347', '#FFA500', '#FFD700'],
-    smoke: ['#808080', '#A9A9A9', '#696969', '#778899'],
-    star: ['#FFD700', '#FFFF00', '#FFFFFF', '#FFA500'],
-    heart: ['#FF69B4', '#FF1493', '#FFB6C1', '#DB7093'],
-    circle: ['#00CED1', '#00FF7F', '#FF69B4', '#FFD700'],
-    spiral: ['#9400D3', '#FF00FF', '#00BFFF', '#7FFF00'],
-    explosion: ['#FF0000', '#FFA500', '#FFFF00', '#FFFFFF'],
-    trail: ['#4169E1', '#00BFFF', '#87CEEB', '#1E90FF'],
-    confetti: ['#FF6B6B', '#4ECDC4', '#45B7D1', '#96CEB4', '#FFEAA7', '#DDA0DD'],
-    magic: ['#9932CC', '#8A2BE2', '#9370DB', '#BA55D3'],
-    bubble: ['#E0FFFF', '#87CEEB', '#B0E0E6', '#ADD8E6'],
-  };
+// ============================================================================
+// Default Configuration
+// ============================================================================
 
-  initialize(canvas: HTMLCanvasElement): void {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext('2d');
-    this.resize();
-    window.addEventListener('resize', () => this.resize());
+export const DEFAULT_PARTICLE_CONFIG: ParticleConfig = {
+  count: 800,
+  size: 0.1,
+  sizeVariation: 0.3,
+  color: new THREE.Color(0.5, 0.7, 1.0),
+  colorVariation: 0.1,
+  damping: 0.98,
+  noiseScale: 0.003,
+  noiseStrength: 0.15,
+  maxSpeed: 2.0,
+  trailLength: 0.92,
+  bloomIntensity: 0.3,
+};
+
+// ============================================================================
+// Particle Engine Class
+// ============================================================================
+
+export class ParticleEngine {
+  private config: ParticleConfig;
+  private state: ParticleState;
+  private geometry: THREE.BufferGeometry;
+  private material: THREE.ShaderMaterial;
+  private points: THREE.Points;
+  private noise3D: ReturnType<typeof createNoise3D>;
+  private noise4D: ReturnType<typeof createNoise4D>;
+  private time: number = 0;
+  private mode: ParticleMode = 'FREE';
+  private bounds: THREE.Vector3;
+  private modeTransition: number = 0;
+  private targetMode: ParticleMode = 'FREE';
+  private handPresent: boolean = false;
+
+  constructor(config: Partial<ParticleConfig> = {}) {
+    this.config = { ...DEFAULT_PARTICLE_CONFIG, ...config };
+    this.noise3D = createNoise3D();
+    this.noise4D = createNoise4D();
+    this.bounds = new THREE.Vector3(20, 15, 10);
+    
+    this.state = this.initializeState();
+    this.geometry = this.createGeometry();
+    this.material = this.createMaterial();
+    this.points = new THREE.Points(this.geometry, this.material);
+    this.points.frustumCulled = false;
   }
 
-  resize(): void {
-    if (!this.canvas) return;
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const rect = this.canvas.getBoundingClientRect();
-    this.width = rect.width;
-    this.height = rect.height;
-    this.canvas.width = rect.width * dpr;
-    this.canvas.height = rect.height * dpr;
-    if (this.ctx) {
-      this.ctx.scale(dpr, dpr);
+  // --------------------------------------------------------------------------
+  // Initialization
+  // --------------------------------------------------------------------------
+
+  private initializeState(): ParticleState {
+    const count = this.config.count;
+    
+    const positions = new Float32Array(count * 3);
+    const velocities = new Float32Array(count * 3);
+    const accelerations = new Float32Array(count * 3);
+    const dampings = new Float32Array(count);
+    const noiseOffsets = new Float32Array(count * 3);
+    const lives = new Float32Array(count);
+    const sizes = new Float32Array(count);
+    const colors = new Float32Array(count * 3);
+    const originalPositions = new Float32Array(count * 3);
+    const targetPositions = new Float32Array(count * 3);
+
+    // Initialize particles in a spherical distribution
+    for (let i = 0; i < count; i++) {
+      const i3 = i * 3;
+      
+      // Spherical distribution with some randomness
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(2 * Math.random() - 1);
+      const radius = 5 + Math.random() * 10;
+      
+      const x = radius * Math.sin(phi) * Math.cos(theta);
+      const y = radius * Math.sin(phi) * Math.sin(theta);
+      const z = (Math.random() - 0.5) * 5;
+      
+      positions[i3] = x;
+      positions[i3 + 1] = y;
+      positions[i3 + 2] = z;
+      
+      originalPositions[i3] = x;
+      originalPositions[i3 + 1] = y;
+      originalPositions[i3 + 2] = z;
+      
+      targetPositions[i3] = x;
+      targetPositions[i3 + 1] = y;
+      targetPositions[i3 + 2] = z;
+      
+      // Random initial velocities
+      velocities[i3] = (Math.random() - 0.5) * 0.1;
+      velocities[i3 + 1] = (Math.random() - 0.5) * 0.1;
+      velocities[i3 + 2] = (Math.random() - 0.5) * 0.05;
+      
+      // Damping with variation
+      dampings[i] = this.config.damping + (Math.random() - 0.5) * 0.02;
+      
+      // Noise offsets for organic movement
+      noiseOffsets[i3] = Math.random() * 1000;
+      noiseOffsets[i3 + 1] = Math.random() * 1000;
+      noiseOffsets[i3 + 2] = Math.random() * 1000;
+      
+      // Life (for fading effects)
+      lives[i] = 0.5 + Math.random() * 0.5;
+      
+      // Size with variation
+      sizes[i] = this.config.size * (1 + (Math.random() - 0.5) * this.config.sizeVariation);
+      
+      // Color with variation
+      const hue = (0.5 + (Math.random() - 0.5) * this.config.colorVariation) % 1;
+      const color = new THREE.Color().setHSL(hue, 0.8, 0.6);
+      colors[i3] = color.r;
+      colors[i3 + 1] = color.g;
+      colors[i3 + 2] = color.b;
     }
-  }
 
-  start(): void {
-    if (this.isRunning) return;
-    this.isRunning = true;
-    this.lastTime = performance.now();
-    this.animate();
-  }
-
-  stop(): void {
-    this.isRunning = false;
-    if (this.animationId) {
-      cancelAnimationFrame(this.animationId);
-      this.animationId = null;
-    }
-  }
-
-  clear(): void {
-    this.particles = [];
-  }
-
-  private animate(): void {
-    if (!this.isRunning) return;
-
-    const currentTime = performance.now();
-    const deltaTime = (currentTime - this.lastTime) / 1000;
-    this.lastTime = currentTime;
-    this.fps = Math.round(1 / deltaTime);
-
-    this.update(deltaTime, currentTime);
-    this.render();
-
-    this.animationId = requestAnimationFrame(() => this.animate());
-  }
-
-  update(deltaTime?: number, currentTime?: number): void {
-    if (!deltaTime || !currentTime) {
-      currentTime = performance.now();
-      deltaTime = (currentTime - this.lastTime) / 1000;
-      this.lastTime = currentTime;
-      this.fps = Math.round(1 / deltaTime);
-    }
-
-    this.emitters.forEach((emitter, id) => {
-      if (emitter.burst) {
-        this.createBurst(emitter);
-        emitter.burst = false;
-      } else {
-        const interval = 1 / emitter.rate;
-        if (!emitter.lastEmit || currentTime - emitter.lastEmit > interval * 1000) {
-          this.emitParticle(emitter);
-          emitter.lastEmit = currentTime;
-        }
-      }
-    });
-
-    this.particles = this.particles.filter(p => {
-      p.x += p.vx * deltaTime * 60;
-      p.y += p.vy * deltaTime * 60;
-      p.vy += 0.1 * deltaTime * 60;
-      p.rotation += p.rotationSpeed * deltaTime * 60;
-      p.life -= deltaTime;
-
-      if (p.type === 'bubble') {
-        p.vy -= 0.05 * deltaTime * 60;
-        p.x += Math.sin(p.life * 5) * 0.5 * deltaTime * 60;
-      }
-
-      if (p.type === 'spiral') {
-        const angle = Math.atan2(p.vy, p.vx) + 0.1;
-        const speed = Math.sqrt(p.vx * p.vx + p.vy * p.vy);
-        p.vx = Math.cos(angle) * speed;
-        p.vy = Math.sin(angle) * speed;
-      }
-
-      return p.life > 0;
-    });
-  }
-
-  draw(ctx: CanvasRenderingContext2D): void {
-    ctx.clearRect(0, 0, this.width, this.height);
-
-    this.particles.forEach(p => {
-      const alpha = Math.min(p.life / 0.3, 1) * (1 - p.life / p.maxLife);
-      const scale = 1 + (1 - p.life / p.maxLife) * 0.5;
-
-      ctx.save();
-      ctx.translate(p.x * this.width, p.y * this.height);
-      ctx.rotate(p.rotation);
-      ctx.globalAlpha = alpha;
-
-      if (p.glow > 0) {
-        ctx.shadowBlur = p.glow;
-        ctx.shadowColor = p.color;
-      }
-
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-
-      switch (p.type) {
-        case 'spark':
-        case 'star':
-          this.drawStar(ctx, 0, 0, p.size * scale, p.size * scale / 2, 4);
-          break;
-        case 'heart':
-          this.drawHeart(ctx, 0, 0, p.size * scale);
-          break;
-        case 'circle':
-        case 'bubble':
-          ctx.arc(0, 0, p.size * scale, 0, Math.PI * 2);
-          break;
-        case 'spiral':
-          this.drawSpiral(ctx, 0, 0, p.size * scale, 3);
-          break;
-        case 'fire':
-        case 'smoke':
-        case 'explosion':
-        case 'magic':
-          ctx.arc(0, 0, p.size * scale * (1 + (1 - p.life / p.maxLife)), 0, Math.PI * 2);
-          break;
-        case 'trail':
-          ctx.ellipse(0, 0, p.size * scale * 2, p.size * scale, 0, 0, Math.PI * 2);
-          break;
-        case 'confetti':
-          ctx.fillRect(-p.size * scale / 2, -p.size * scale / 4, p.size * scale, p.size * scale / 2);
-          break;
-        default:
-          ctx.arc(0, 0, p.size * scale, 0, Math.PI * 2);
-      }
-
-      ctx.fill();
-      ctx.restore();
-    });
-  }
-
-  setBounds(width: number, height: number): void {
-    this.width = width;
-    this.height = height;
-  }
-
-  addBurst(burst: Particle[]): void {
-    this.particles.push(...burst);
-  }
-
-  private updateParticles(deltaTime: number, currentTime: number): void {
-    this.emitters.forEach((emitter, id) => {
-      if (emitter.burst) {
-        this.createBurst(emitter);
-        emitter.burst = false;
-      } else {
-        const interval = 1 / emitter.rate;
-        if (!emitter.lastEmit || currentTime - emitter.lastEmit > interval * 1000) {
-          this.emitParticle(emitter);
-          emitter.lastEmit = currentTime;
-        }
-      }
-    });
-
-    this.particles = this.particles.filter(p => {
-      p.x += p.vx * deltaTime * 60;
-      p.y += p.vy * deltaTime * 60;
-      p.vy += 0.1 * deltaTime * 60;
-      p.rotation += p.rotationSpeed * deltaTime * 60;
-      p.life -= deltaTime;
-
-      if (p.type === 'bubble') {
-        p.vy -= 0.05 * deltaTime * 60;
-        p.x += Math.sin(p.life * 5) * 0.5 * deltaTime * 60;
-      }
-
-      if (p.type === 'spiral') {
-        const angle = Math.atan2(p.vy, p.vx) + 0.1;
-        const speed = Math.sqrt(p.vx * p.vx + p.vy * p.vy);
-        p.vx = Math.cos(angle) * speed;
-        p.vy = Math.sin(angle) * speed;
-      }
-
-      return p.life > 0;
-    });
-  }
-
-  private render(): void {
-    if (!this.ctx) return;
-
-    this.ctx.clearRect(0, 0, this.width, this.height);
-
-    this.particles.forEach(p => {
-      const alpha = Math.min(p.life / 0.3, 1) * (1 - p.life / p.maxLife);
-      const scale = 1 + (1 - p.life / p.maxLife) * 0.5;
-
-      this.ctx!.save();
-      this.ctx!.translate(p.x * this.width, p.y * this.height);
-      this.ctx!.rotate(p.rotation);
-      this.ctx!.globalAlpha = alpha;
-
-      if (p.glow > 0) {
-        this.ctx!.shadowBlur = p.glow;
-        this.ctx!.shadowColor = p.color;
-      }
-
-      this.ctx!.fillStyle = p.color;
-      this.ctx!.beginPath();
-
-      switch (p.type) {
-        case 'spark':
-        case 'star':
-          this.drawStar(this.ctx!, 0, 0, p.size * scale, p.size * scale / 2, 4);
-          break;
-        case 'heart':
-          this.drawHeart(this.ctx!, 0, 0, p.size * scale);
-          break;
-        case 'circle':
-        case 'bubble':
-          this.ctx!.arc(0, 0, p.size * scale, 0, Math.PI * 2);
-          break;
-        case 'spiral':
-          this.drawSpiral(this.ctx!, 0, 0, p.size * scale, 3);
-          break;
-        case 'fire':
-        case 'smoke':
-        case 'explosion':
-        case 'trail':
-        case 'magic':
-          this.ctx!.arc(0, 0, p.size * scale * (1 + (1 - p.life / p.maxLife)), 0, Math.PI * 2);
-          break;
-        case 'confetti':
-          this.ctx!.fillRect(-p.size * scale / 2, -p.size * scale / 4, p.size * scale, p.size * scale / 2);
-          break;
-        default:
-          this.ctx!.arc(0, 0, p.size * scale, 0, Math.PI * 2);
-      }
-
-      this.ctx!.fill();
-      this.ctx!.restore();
-    });
-  }
-
-  private drawStar(ctx: CanvasRenderingContext2D, cx: number, cy: number, outerRadius: number, innerRadius: number, points: number): void {
-    ctx.moveTo(cx, cy - outerRadius);
-    for (let i = 0; i < points * 2; i++) {
-      const radius = i % 2 === 0 ? outerRadius : innerRadius;
-      const angle = (Math.PI / points) * i - Math.PI / 2;
-      ctx.lineTo(cx + Math.cos(angle) * radius, cy + Math.sin(angle) * radius);
-    }
-    ctx.closePath();
-  }
-
-  private drawHeart(ctx: CanvasRenderingContext2D, cx: number, cy: number, size: number): void {
-    const s = size;
-    ctx.moveTo(cx, cy + s * 0.3);
-    ctx.bezierCurveTo(cx - s * 0.5, cy - s * 0.3, cx - s, cy + s * 0.3, cx, cy + s);
-    ctx.bezierCurveTo(cx + s, cy + s * 0.3, cx + s * 0.5, cy - s * 0.3, cx, cy + s * 0.3);
-  }
-
-  private drawSpiral(ctx: CanvasRenderingContext2D, cx: number, cy: number, size: number, turns: number): void {
-    ctx.moveTo(cx, cy);
-    for (let i = 0; i < turns * 20; i++) {
-      const t = (i / (turns * 20)) * Math.PI * 2 * turns;
-      const r = (size / (turns * 20)) * i;
-      ctx.lineTo(cx + Math.cos(t) * r, cy + Math.sin(t) * r);
-    }
-  }
-
-  private emitParticle(emitter: Emitter): void {
-    const colors = this.particleColors[emitter.type];
-    const color = emitter.color || colors[Math.floor(Math.random() * colors.length)];
-
-    const angle = Math.random() * Math.PI * 2;
-    const speed = 0.002 + Math.random() * 0.003;
-
-    const baseSize = this.getBaseSize(emitter.type);
-
-    this.particles.push({
-      x: emitter.x + (Math.random() - 0.5) * 0.05,
-      y: emitter.y + (Math.random() - 0.5) * 0.05,
-      vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed - 0.001,
-      life: 0.5 + Math.random() * 1.5,
-      maxLife: 1 + Math.random() * 1.5,
-      size: baseSize * (0.5 + Math.random() * 0.5),
-      type: emitter.type,
-      color,
-      rotation: Math.random() * Math.PI * 2,
-      rotationSpeed: (Math.random() - 0.5) * 2,
-      hue: Math.random() * 360,
-      glow: this.getGlow(emitter.type),
-    });
-  }
-
-  private createBurst(emitter: Emitter): void {
-    for (let i = 0; i < emitter.count; i++) {
-      const colors = this.particleColors[emitter.type];
-      const color = emitter.color || colors[Math.floor(Math.random() * colors.length)];
-
-      const angle = (Math.PI * 2 / emitter.count) * i + Math.random() * 0.5;
-      const speed = 0.004 + Math.random() * 0.006;
-
-      const baseSize = this.getBaseSize(emitter.type);
-
-      this.particles.push({
-        x: emitter.x,
-        y: emitter.y,
-        vx: Math.cos(angle) * speed,
-        vy: Math.sin(angle) * speed,
-        life: 0.8 + Math.random() * 1.2,
-        maxLife: 1.5 + Math.random() * 1,
-        size: baseSize * (0.8 + Math.random() * 0.6),
-        type: emitter.type,
-        color,
-        rotation: Math.random() * Math.PI * 2,
-        rotationSpeed: (Math.random() - 0.5) * 3,
-        hue: Math.random() * 360,
-        glow: this.getGlow(emitter.type),
-      });
-    }
-  }
-
-  private getBaseSize(type: ParticleType): number {
-    const sizes: Record<ParticleType, number> = {
-      spark: 0.008,
-      fire: 0.015,
-      smoke: 0.025,
-      star: 0.012,
-      heart: 0.015,
-      circle: 0.01,
-      spiral: 0.008,
-      explosion: 0.02,
-      trail: 0.008,
-      confetti: 0.012,
-      magic: 0.01,
-      bubble: 0.015,
+    return {
+      positions,
+      velocities,
+      accelerations,
+      dampings,
+      noiseOffsets,
+      lives,
+      sizes,
+      colors,
+      originalPositions,
+      targetPositions,
     };
-    return sizes[type] || 0.01;
   }
 
-  private getGlow(type: ParticleType): number {
-    const glowTypes: ParticleType[] = ['spark', 'star', 'magic', 'trail', 'bubble'];
-    return glowTypes.includes(type) ? 15 : 0;
+  private createGeometry(): THREE.BufferGeometry {
+    const geometry = new THREE.BufferGeometry();
+    
+    geometry.setAttribute('position', new THREE.BufferAttribute(this.state.positions, 3));
+    geometry.setAttribute('aSize', new THREE.BufferAttribute(this.state.sizes, 1));
+    geometry.setAttribute('aColor', new THREE.BufferAttribute(this.state.colors, 3));
+    geometry.setAttribute('aLife', new THREE.BufferAttribute(this.state.lives, 1));
+    
+    return geometry;
   }
 
-  addEmitter(id: string, emitter: Emitter): void {
-    this.emitters.set(id, emitter);
+  private createMaterial(): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
+        uSize: { value: this.config.size },
+        uBloomIntensity: { value: this.config.bloomIntensity },
+      },
+      vertexShader: `
+        uniform float uTime;
+        uniform float uPixelRatio;
+        uniform float uSize;
+        
+        attribute float aSize;
+        attribute vec3 aColor;
+        attribute float aLife;
+        
+        varying vec3 vColor;
+        varying float vLife;
+        varying float vDistance;
+        
+        void main() {
+          vec4 modelPosition = modelMatrix * vec4(position, 1.0);
+          vec4 viewPosition = viewMatrix * modelPosition;
+          vec4 projectedPosition = projectionMatrix * viewPosition;
+          
+          gl_Position = projectedPosition;
+          
+          // Size attenuation based on distance
+          float sizeAttenuation = (1.0 / -viewPosition.z);
+          gl_PointSize = aSize * uSize * uPixelRatio * sizeAttenuation * 100.0;
+          gl_PointSize = max(gl_PointSize, 1.0);
+          gl_PointSize = min(gl_PointSize, 64.0);
+          
+          vColor = aColor;
+          vLife = aLife;
+          vDistance = -viewPosition.z;
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        uniform float uBloomIntensity;
+        
+        varying vec3 vColor;
+        varying float vLife;
+        varying float vDistance;
+        
+        void main() {
+          // Circular particle with soft edges
+          vec2 center = gl_PointCoord - vec2(0.5);
+          float dist = length(center);
+          
+          // Soft circular falloff
+          float alpha = 1.0 - smoothstep(0.0, 0.5, dist);
+          alpha *= vLife;
+          
+          // Glow effect
+          float glow = exp(-dist * 3.0) * uBloomIntensity;
+          
+          // Final color with glow
+          vec3 finalColor = vColor + vColor * glow;
+          
+          // Distance-based fade
+          float distanceFade = 1.0 / (1.0 + vDistance * 0.05);
+          alpha *= distanceFade;
+          
+          if (alpha < 0.01) discard;
+          
+          gl_FragColor = vec4(finalColor, alpha);
+        }
+      `,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: true,
+    });
   }
 
-  removeEmitter(id: string): void {
-    this.emitters.delete(id);
+  // --------------------------------------------------------------------------
+  // Public API
+  // --------------------------------------------------------------------------
+
+  public getMesh(): THREE.Points {
+    return this.points;
   }
 
-  triggerGesture(gesture: GestureType, position: Point): void {
-    const x = position.x;
-    const y = position.y;
+  public getParticleCount(): number {
+    return this.config.count;
+  }
 
-    switch (gesture) {
-      case 'open_palm':
-        this.addEmitter('open_palm', {
-          x, y, type: 'magic', rate: 15, burst: false, count: 0,
-        });
-        setTimeout(() => this.removeEmitter('open_palm'), 2000);
+  public setMode(mode: ParticleMode): void {
+    if (mode !== this.mode) {
+      this.targetMode = mode;
+      this.modeTransition = 0;
+    }
+  }
+
+  public getMode(): ParticleMode {
+    return this.mode;
+  }
+
+  public setBounds(width: number, height: number, depth: number = 10): void {
+    this.bounds.set(width, height, depth);
+  }
+
+  public getState(): ParticleState {
+    return this.state;
+  }
+
+  public getConfig(): ParticleConfig {
+    return this.config;
+  }
+
+  public setHandPresent(present: boolean): void {
+    this.handPresent = present;
+  }
+
+  public isHandPresent(): boolean {
+    return this.handPresent;
+  }
+
+  // --------------------------------------------------------------------------
+  // Update Loop
+  // --------------------------------------------------------------------------
+
+  public update(deltaTime: number): void {
+    this.time += deltaTime;
+    
+    const { positions, velocities, accelerations, dampings, lives } = this.state;
+    const count = this.config.count;
+    
+    // If no hand is present, particles stay still (only update uniforms for rendering)
+    if (!this.handPresent) {
+      // Apply strong damping to stop any residual movement
+      for (let i = 0; i < count; i++) {
+        const i3 = i * 3;
+        velocities[i3] *= 0.9;
+        velocities[i3 + 1] *= 0.9;
+        velocities[i3 + 2] *= 0.9;
+        
+        // Keep life static when no hand
+        lives[i] = 0.7;
+      }
+      
+      // Update geometry attributes
+      this.geometry.attributes.position.needsUpdate = true;
+      (this.geometry.attributes.aLife as THREE.BufferAttribute).needsUpdate = true;
+      this.material.uniforms.uTime.value = this.time;
+      return;
+    }
+    
+    // Handle mode transition
+    if (this.targetMode !== this.mode) {
+      this.modeTransition += deltaTime * 2;
+      if (this.modeTransition >= 1) {
+        this.mode = this.targetMode;
+        this.modeTransition = 0;
+      }
+    }
+    
+    for (let i = 0; i < count; i++) {
+      const i3 = i * 3;
+      
+      // Apply mode-specific behavior (only when hand is present)
+      this.applyModeForces(i, i3);
+      
+      // Update velocity with acceleration
+      velocities[i3] += accelerations[i3] * deltaTime;
+      velocities[i3 + 1] += accelerations[i3 + 1] * deltaTime;
+      velocities[i3 + 2] += accelerations[i3 + 2] * deltaTime;
+      
+      // Apply damping
+      velocities[i3] *= dampings[i];
+      velocities[i3 + 1] *= dampings[i];
+      velocities[i3 + 2] *= dampings[i];
+      
+      // Clamp velocity
+      const speed = Math.sqrt(
+        velocities[i3] ** 2 + 
+        velocities[i3 + 1] ** 2 + 
+        velocities[i3 + 2] ** 2
+      );
+      if (speed > this.config.maxSpeed) {
+        const scale = this.config.maxSpeed / speed;
+        velocities[i3] *= scale;
+        velocities[i3 + 1] *= scale;
+        velocities[i3 + 2] *= scale;
+      }
+      
+      // Update position
+      positions[i3] += velocities[i3];
+      positions[i3 + 1] += velocities[i3 + 1];
+      positions[i3 + 2] += velocities[i3 + 2];
+      
+      // Soft boundary containment
+      this.applyBoundaryForces(i, i3);
+      
+      // Reset acceleration
+      accelerations[i3] = 0;
+      accelerations[i3 + 1] = 0;
+      accelerations[i3 + 2] = 0;
+      
+      // Update life (pulsing effect)
+      lives[i] = 0.5 + 0.5 * Math.sin(this.time * 2 + i * 0.01);
+    }
+    
+    // Update geometry attributes
+    this.geometry.attributes.position.needsUpdate = true;
+    (this.geometry.attributes.aLife as THREE.BufferAttribute).needsUpdate = true;
+    
+    // Update uniforms
+    this.material.uniforms.uTime.value = this.time;
+  }
+
+  private applyModeForces(i: number, i3: number): void {
+    const { positions, velocities, targetPositions, originalPositions } = this.state;
+    
+    switch (this.mode) {
+      case 'FOLLOW':
+        // Particles follow their target positions
+        const followStrength = 0.02;
+        velocities[i3] += (targetPositions[i3] - positions[i3]) * followStrength;
+        velocities[i3 + 1] += (targetPositions[i3 + 1] - positions[i3 + 1]) * followStrength;
+        velocities[i3 + 2] += (targetPositions[i3 + 2] - positions[i3 + 2]) * followStrength;
         break;
-
-      case 'pinch':
-        this.addEmitter('pinch', {
-          x, y, type: 'spark', rate: 0, burst: true, count: 20,
-        });
+        
+      case 'SWIRL':
+        // Particles swirl around center
+        const swirlStrength = 0.01;
+        const dx = positions[i3];
+        const dy = positions[i3 + 1];
+        const dist = Math.sqrt(dx * dx + dy * dy) + 0.1;
+        velocities[i3] += (-dy / dist) * swirlStrength;
+        velocities[i3 + 1] += (dx / dist) * swirlStrength;
         break;
-
-      case 'fist':
-        this.addEmitter('fist', {
-          x, y, type: 'fire', rate: 20, burst: false, count: 0,
-        });
+        
+      case 'WAVE':
+        // Particles form wave patterns
+        const waveStrength = 0.005;
+        const waveFreq = 0.3;
+        const targetY = Math.sin(positions[i3] * waveFreq + this.time * 2) * 3;
+        velocities[i3 + 1] += (targetY - positions[i3 + 1]) * waveStrength;
         break;
-
-      case 'point':
-        this.addEmitter('point', {
-          x, y, type: 'trail', rate: 25, burst: false, count: 0,
-        });
-        break;
-
-      case 'peace':
-        this.addEmitter('peace', {
-          x, y, type: 'star', rate: 0, burst: true, count: 15,
-        });
-        break;
-
-      case 'thumbs_up':
-        this.addEmitter('thumbs_up', {
-          x, y, type: 'heart', rate: 0, burst: true, count: 10,
-        });
-        break;
-
-      case 'wave':
-        this.addEmitter('wave', {
-          x, y, type: 'spiral', rate: 30, burst: false, count: 0,
-        });
-        setTimeout(() => this.removeEmitter('wave'), 1500);
-        break;
-
-      case 'swipe_left':
-      case 'swipe_right':
-      case 'swipe_up':
-      case 'swipe_down':
-        this.addEmitter('swipe', {
-          x, y, type: 'explosion', rate: 0, burst: true, count: 30,
-        });
-        break;
-
-      case 'grab':
-        this.addEmitter('grab', {
-          x, y, type: 'bubble', rate: 10, burst: false, count: 0,
-        });
-        break;
-
-      case 'release':
-        this.addEmitter('release', {
-          x, y, type: 'confetti', rate: 0, burst: true, count: 25,
-        });
+        
+      case 'FREE':
+      default:
+        // Gentle return to original positions
+        const returnStrength = 0.001;
+        velocities[i3] += (originalPositions[i3] - positions[i3]) * returnStrength;
+        velocities[i3 + 1] += (originalPositions[i3 + 1] - positions[i3 + 1]) * returnStrength;
+        velocities[i3 + 2] += (originalPositions[i3 + 2] - positions[i3 + 2]) * returnStrength;
         break;
     }
   }
 
-  getParticleCount(): number {
-    return this.particles.length;
+  private applyBoundaryForces(i: number, i3: number): void {
+    const { positions, velocities } = this.state;
+    const boundaryForce = 0.1;
+    const margin = 2;
+    
+    // X bounds
+    if (positions[i3] > this.bounds.x - margin) {
+      velocities[i3] -= (positions[i3] - (this.bounds.x - margin)) * boundaryForce;
+    } else if (positions[i3] < -this.bounds.x + margin) {
+      velocities[i3] -= (positions[i3] - (-this.bounds.x + margin)) * boundaryForce;
+    }
+    
+    // Y bounds
+    if (positions[i3 + 1] > this.bounds.y - margin) {
+      velocities[i3 + 1] -= (positions[i3 + 1] - (this.bounds.y - margin)) * boundaryForce;
+    } else if (positions[i3 + 1] < -this.bounds.y + margin) {
+      velocities[i3 + 1] -= (positions[i3 + 1] - (-this.bounds.y + margin)) * boundaryForce;
+    }
+    
+    // Z bounds
+    if (positions[i3 + 2] > this.bounds.z - margin) {
+      velocities[i3 + 2] -= (positions[i3 + 2] - (this.bounds.z - margin)) * boundaryForce;
+    } else if (positions[i3 + 2] < -this.bounds.z + margin) {
+      velocities[i3 + 2] -= (positions[i3 + 2] - (-this.bounds.z + margin)) * boundaryForce;
+    }
   }
 
-  getFPS(): number {
-    return this.fps;
+  // --------------------------------------------------------------------------
+  // Cleanup
+  // --------------------------------------------------------------------------
+
+  public dispose(): void {
+    this.geometry.dispose();
+    this.material.dispose();
   }
 }
-
-const globalParticleSystem = new ParticleSystem();
-
-export function useParticleSystem(): ParticleSystem {
-  return globalParticleSystem;
-}
-
-export function createParticleBurst(
-  x: number,
-  y: number,
-  count: number,
-  colors: string[],
-  gestureType?: string
-): Particle[] {
-  const burst: Particle[] = [];
-  const width = globalParticleSystem['width'] || 1;
-  const height = globalParticleSystem['height'] || 1;
-
-  for (let i = 0; i < count; i++) {
-    const angle = (Math.PI * 2 / count) * i + Math.random() * 0.5;
-    const speed = 0.004 + Math.random() * 0.008;
-    const color = colors[Math.floor(Math.random() * colors.length)];
-
-    // Normalize coordinates if they're in pixel space
-    const normalizedX = x > 1 ? x / width : x;
-    const normalizedY = y > 1 ? y / height : y;
-
-    burst.push({
-      x: normalizedX,
-      y: normalizedY,
-      vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed,
-      life: 1.0 + Math.random() * 1.5,
-      maxLife: 2.0 + Math.random() * 1,
-      size: 0.015 * (0.8 + Math.random() * 0.8),
-      type: (gestureType as ParticleType) || 'spark',
-      color,
-      rotation: Math.random() * Math.PI * 2,
-      rotationSpeed: (Math.random() - 0.5) * 3,
-      hue: Math.random() * 360,
-      glow: 20,
-    });
-  }
-
-  return burst;
-}
-
-export function createTrailParticle(
-  x: number,
-  y: number,
-  hue: number
-): Particle {
-  const width = globalParticleSystem['width'] || 1;
-  const height = globalParticleSystem['height'] || 1;
-
-  // Normalize coordinates if they're in pixel space
-  const normalizedX = x > 1 ? x / width : x;
-  const normalizedY = y > 1 ? y / height : y;
-
-  const angle = Math.random() * Math.PI * 2;
-  const speed = 0.001 + Math.random() * 0.002;
-
-  return {
-    x: normalizedX + (Math.random() - 0.5) * 0.02,
-    y: normalizedY + (Math.random() - 0.5) * 0.02,
-    vx: Math.cos(angle) * speed,
-    vy: Math.sin(angle) * speed - 0.001,
-    life: 0.5 + Math.random() * 1.0,
-    maxLife: 1.5,
-    size: 0.008 * (0.5 + Math.random() * 0.5),
-    type: 'magic',
-    color: `hsl(${hue}, 80%, 60%)`,
-    rotation: Math.random() * Math.PI * 2,
-    rotationSpeed: (Math.random() - 0.5) * 2,
-    hue,
-    glow: 15,
-  };
-}
-
-export function createContinuousFlow(
-  x: number,
-  y: number,
-  rate: number,
-  colors: string[],
-  gestureType?: string
-): Particle[] {
-  const flow: Particle[] = [];
-  const count = Math.floor(rate * 0.5);
-
-  for (let i = 0; i < count; i++) {
-    const angle = Math.random() * Math.PI * 2;
-    const speed = 0.002 + Math.random() * 0.003;
-    const color = colors[Math.floor(Math.random() * colors.length)];
-
-    flow.push({
-      x: (x / globalParticleSystem['width'] || x) + (Math.random() - 0.5) * 0.05,
-      y: (y / globalParticleSystem['height'] || y) + (Math.random() - 0.5) * 0.05,
-      vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed - 0.001,
-      life: 0.5 + Math.random() * 1.5,
-      maxLife: 1 + Math.random() * 1.5,
-      size: 0.01 * (0.5 + Math.random() * 0.5),
-      type: (gestureType as ParticleType) || 'magic',
-      color,
-      rotation: Math.random() * Math.PI * 2,
-      rotationSpeed: (Math.random() - 0.5) * 2,
-      hue: Math.random() * 360,
-      glow: 15,
-    });
-  }
-
-  return flow;
-}
-
-export { ParticleSystem, type Particle, type Emitter };
